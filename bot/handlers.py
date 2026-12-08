@@ -4,7 +4,7 @@ import asyncio
 import html
 import logging
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from aiogram import Bot, F, Router
@@ -18,8 +18,9 @@ from aiogram.types import (
     Message,
 )
 
+from .ai import AiResponder
 from .config import Config
-from .replies import Reply, TemplateStore, choose_followup, choose_reply, is_important
+from .replies import PART_SEPARATOR, Reply, TemplateStore, choose_followup, choose_reply, is_important
 from .storage import Connection, Storage
 
 log = logging.getLogger(__name__)
@@ -104,7 +105,9 @@ def format_notification(
     return "\n".join(lines).strip()
 
 
-def create_router(config: Config, storage: Storage, templates: TemplateStore) -> Router:
+def create_router(
+    config: Config, storage: Storage, templates: TemplateStore, ai: AiResponder | None = None
+) -> Router:
     router = Router()
     pending: dict[int, asyncio.Task] = {}
     # Сообщения собеседника, пришедшие за время ожидания перед ответом.
@@ -209,6 +212,12 @@ def create_router(config: Config, storage: Storage, templates: TemplateStore) ->
                 status = None if followup else "уже отвечал недавно"
             elif reply is None:
                 status = "ответ не нужен"
+
+            # ИИ заменяет только текст ответа по умолчанию. Если API не ответил, остаётся шаблон.
+            if reply is not None and ai is not None and reply.key == "default" and not only_sticker:
+                generated = await ai.generate(name, text)
+                if generated:
+                    reply = replace(reply, text=PART_SEPARATOR.join(generated))
 
             if reply is not None:
                 if not await send_reply(bot, chat_id, conn, reply, items[-1].message_id):
@@ -333,8 +342,9 @@ def create_router(config: Config, storage: Storage, templates: TemplateStore) ->
         if not is_owner(message.from_user.id):
             return
         state = "включены" if storage.is_enabled() else "выключены"
+        ai_state = f"{config.ai_provider}, {config.ai_model}" if ai is not None else "выключен"
         await message.answer(
-            f"Автоответы {state}.\nОповещения: {config.notify_mode}.\nШаблоны: {config.replies_file}."
+            f"Автоответы {state}.\nОповещения: {config.notify_mode}.\nШаблоны: {config.replies_file}.\nИИ: {ai_state}."
         )
 
     @router.message(private_chat, Command("ignore", "unignore"))
