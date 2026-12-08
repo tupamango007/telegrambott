@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 
 
 NOTIFY_MODES = {"all", "replies", "important", "off"}
+AI_PROVIDERS = {"openai", "anthropic"}
 
 
 def _notify_mode(value: str | None) -> str:
@@ -20,6 +21,13 @@ def _notify_mode(value: str | None) -> str:
     return value
 
 
+def _ai_provider(value: str | None) -> str:
+    value = (value or "openai").strip().lower()
+    if value not in AI_PROVIDERS:
+        raise RuntimeError(f"AI_PROVIDER должен быть одним из: {', '.join(sorted(AI_PROVIDERS))}")
+    return value
+
+
 @dataclass(frozen=True)
 class Config:
     telegram_token: str
@@ -31,6 +39,13 @@ class Config:
     notify_mode: str  # all | replies | important | off
     owner_id: int | None
     mark_as_read: bool
+    # ИИ-ответы (необязательно): включаются, если задан AI_API_KEY
+    ai_api_key: str | None = None
+    ai_provider: str = "openai"  # openai (любой OpenAI-совместимый API) | anthropic
+    ai_base_url: str | None = None
+    ai_model: str = ""
+    ai_system_prompt: str = ""
+    ai_timeout_seconds: float = 20.0
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -38,6 +53,10 @@ class Config:
         token = os.getenv("TELEGRAM_BOT_TOKEN")
         if not token:
             raise RuntimeError("Не задан TELEGRAM_BOT_TOKEN (см. .env.example)")
+        ai_api_key = (os.getenv("AI_API_KEY") or "").strip() or None
+        ai_model = (os.getenv("AI_MODEL") or "").strip()
+        if ai_api_key and not ai_model:
+            raise RuntimeError("Задан AI_API_KEY, но не задан AI_MODEL (см. .env.example)")
         return cls(
             telegram_token=token,
             replies_file=Path(os.getenv("REPLIES_FILE", "replies.toml")),
@@ -48,4 +67,10 @@ class Config:
             notify_mode=_notify_mode(os.getenv("NOTIFY_OWNER")),
             owner_id=int(os.environ["OWNER_ID"]) if os.getenv("OWNER_ID", "").strip() else None,
             mark_as_read=os.getenv("MARK_AS_READ", "true").strip().lower() not in {"0", "false", "no", "нет"},
+            ai_api_key=ai_api_key,
+            ai_provider=_ai_provider(os.getenv("AI_PROVIDER")),
+            ai_base_url=(os.getenv("AI_BASE_URL") or "").strip() or None,
+            ai_model=ai_model,
+            ai_system_prompt=os.getenv("AI_SYSTEM_PROMPT", "").strip(),
+            ai_timeout_seconds=float(os.getenv("AI_TIMEOUT_SECONDS", "20")),
         )
