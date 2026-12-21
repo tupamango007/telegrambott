@@ -19,6 +19,7 @@ from aiogram.types import (
 )
 
 from .ai import AiResponder
+from .context import ChatContext, History
 from .config import Config
 from .replies import PART_SEPARATOR, Reply, TemplateStore, choose_followup, choose_reply, is_important
 from .storage import Connection, Storage
@@ -106,14 +107,14 @@ def format_notification(
 
 
 async def personalize_reply(
-    reply: Reply, ai: AiResponder, name: str, text: str, all_replies: bool
+    reply: Reply, ai: AiResponder, name: str, text: str, all_replies: bool, history: History = ()
 ) -> Reply:
     if not text.strip() or reply.key == "sticker":
         return reply
     if reply.key == "default":
-        generated = await ai.generate(name, text)
+        generated = await ai.generate(name, text, history=history)
     elif all_replies and reply.text:
-        generated = await ai.generate(name, text, draft=reply.text)
+        generated = await ai.generate(name, text, draft=reply.text, history=history)
     else:
         return reply
     if not generated:
@@ -125,6 +126,7 @@ def create_router(
     config: Config, storage: Storage, templates: TemplateStore, ai: AiResponder | None = None
 ) -> Router:
     router = Router()
+    context = ChatContext(config.ai_context_turns)
     pending: dict[int, asyncio.Task] = {}
     # Сообщения собеседника, пришедшие за время ожидания перед ответом.
     unanswered: dict[int, list[Incoming]] = {}
@@ -232,9 +234,13 @@ def create_router(
             if reply is not None:
                 template = reply
                 if ai is not None and not only_sticker:
-                    reply = await personalize_reply(reply, ai, name, text, config.ai_all_replies)
+                    reply = await personalize_reply(
+                        reply, ai, name, text, config.ai_all_replies, context.get((conn.id, chat_id))
+                    )
                 if not await send_reply(bot, chat_id, conn, reply, items[-1].message_id):
                     return  # владелец подключился к разговору
+                if reply is not template and reply.text:
+                    context.remember((conn.id, chat_id), text, reply.text)
                 storage.mark_sent(chat_id, reply.key)
                 if reply.variant:
                     last_variant[chat_id] = reply.variant
@@ -281,6 +287,7 @@ def create_router(
         if message.from_user.id == conn.owner_id:
             # Владелец ответил сам — даём ему вести разговор.
             unanswered.pop(chat_id, None)
+            context.clear((conn.id, chat_id))
             storage.pause_chat(chat_id, config.owner_takeover_minutes * 60)
             if task := pending.pop(chat_id, None):
                 task.cancel()
@@ -357,7 +364,8 @@ def create_router(
         state = "включены" if storage.is_enabled() else "выключены"
         ai_state = f"{config.ai_provider}, {config.ai_model}" if ai is not None else "выключен"
         await message.answer(
-            f"Автоответы {state}.\nОповещения: {config.notify_mode}.\nШаблоны: {config.replies_file}.\nИИ: {ai_state}."
+            f"Автоответы {state}.\nОповещения: {config.notify_mode}.\nШаблоны: {config.replies_file}.\nИИ: {ai_state}.\n"
+            f"Контекст (пар): {config.ai_context_turns if ai else 0}."
         )
 
     @router.message(private_chat, Command("ignore", "unignore"))

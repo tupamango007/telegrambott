@@ -47,6 +47,8 @@ class Config:
     ai_system_prompt: str = ""
     ai_timeout_seconds: float = 20.0
     ai_all_replies: bool = False
+    ai_context_turns: int = 0
+    ai_personality: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -84,6 +86,8 @@ class Config:
             ai_base_url=base_url,
             ai_model=ai_model,
             ai_system_prompt=os.getenv("AI_SYSTEM_PROMPT", "").strip(),
+            ai_context_turns=max(0, min(10, int(os.getenv("AI_CONTEXT_TURNS") or 0))),
+            ai_personality=os.getenv("AI_PERSONALITY", "").strip(),
             ai_all_replies=os.getenv("AI_ALL_REPLIES", "").strip().lower() in {"true", "1", "yes", "on"},
             ai_timeout_seconds=float(os.getenv("AI_TIMEOUT_SECONDS", "20")),
         )
