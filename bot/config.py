@@ -51,11 +51,22 @@ class Config:
     @classmethod
     def from_env(cls) -> "Config":
         load_dotenv()
-        token = os.getenv("TELEGRAM_BOT_TOKEN")
+        token = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN")
         if not token:
             raise RuntimeError("Не задан TELEGRAM_BOT_TOKEN (см. .env.example)")
         ai_api_key = (os.getenv("AI_API_KEY") or "").strip() or None
         ai_model = (os.getenv("AI_MODEL") or "").strip()
+        provider = _ai_provider(os.getenv("AI_PROVIDER"))
+        base_url = (os.getenv("AI_BASE_URL") or "").strip() or None
+        # Не отправляем ключи Google на произвольный совместимый сервер.
+        if not ai_api_key and not base_url:
+            gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+            if gemini_key and not os.getenv("AI_PROVIDER", "").strip():
+                provider = "gemini"
+            if provider == "gemini":
+                ai_api_key = gemini_key or os.getenv("API_KEY", "").strip() or None
+        if ai_api_key and provider == "gemini":
+            ai_model = ai_model or "gemini-flash-latest"
         if ai_api_key and not ai_model:
             raise RuntimeError("Задан AI_API_KEY, но не задан AI_MODEL (см. .env.example)")
         return cls(
@@ -69,8 +80,8 @@ class Config:
             owner_id=int(os.environ["OWNER_ID"]) if os.getenv("OWNER_ID", "").strip() else None,
             mark_as_read=os.getenv("MARK_AS_READ", "true").strip().lower() not in {"0", "false", "no", "нет"},
             ai_api_key=ai_api_key,
-            ai_provider=_ai_provider(os.getenv("AI_PROVIDER")),
-            ai_base_url=(os.getenv("AI_BASE_URL") or "").strip() or None,
+            ai_provider=provider,
+            ai_base_url=base_url,
             ai_model=ai_model,
             ai_system_prompt=os.getenv("AI_SYSTEM_PROMPT", "").strip(),
             ai_all_replies=os.getenv("AI_ALL_REPLIES", "").strip().lower() in {"true", "1", "yes", "on"},
