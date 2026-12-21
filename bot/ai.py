@@ -1,6 +1,8 @@
 """Генерация автоответа через любой LLM API. Любая ошибка → None, и бот вернётся к шаблону."""
 
+import asyncio
 import logging
+import random
 from urllib.parse import quote
 
 import aiohttp
@@ -70,25 +72,30 @@ class AiResponder:
     def __init__(
         self, provider: str, api_key: str, base_url: str | None, model: str, system_prompt: str, timeout: float,
         personality: str = "",
+        fallback_model: str = "gemini-flash-lite-latest",
     ) -> None:
         self._provider = provider
         self._api_key = api_key
         self._base_url = (base_url or DEFAULT_BASE_URLS[provider]).rstrip("/")
         self._model = model
+        self._fallback_model = fallback_model.strip().removeprefix("models/")
+        self._native_gemini = provider == "gemini" and self._base_url == DEFAULT_BASE_URLS["gemini"]
         self._system = system_prompt or DEFAULT_SYSTEM_PROMPT
         style = personality.strip() or ("" if system_prompt else DEFAULT_PERSONALITY)
         if style:
             self._system += "\nСтиль общения: " + style
         self._timeout = aiohttp.ClientTimeout(total=timeout)
 
-    async def _request(self, session: aiohttp.ClientSession, user_content: str, history: History = ()) -> str:
+    async def _request(
+        self, session: aiohttp.ClientSession, user_content: str, history: History = (), *, model: str | None = None
+    ) -> str:
         messages = []
         for incoming, answer in history:
             messages.append({"role": "user", "content": f"<message>{incoming}</message>"})
             messages.append({"role": "assistant", "content": answer})
         messages.append({"role": "user", "content": user_content})
-        if self._provider == "gemini" and self._base_url == DEFAULT_BASE_URLS["gemini"]:
-            model = quote(self._model.removeprefix("models/"), safe="")
+        if self._native_gemini:
+            model = quote((model or self._model).removeprefix("models/"), safe="")
             async with session.post(
                 f"{self._base_url}/models/{model}:generateContent",
                 headers={"x-goog-api-key": self._api_key},
@@ -146,13 +153,40 @@ class AiResponder:
             data = await resp.json()
         return data["choices"][0]["message"]["content"] or ""
 
-    async def _complete(self, content: str, history: History = ()) -> str:
+    async def _complete(self, content: str, history: History = ()) -> tuple[str, str, int]:
+        # Модель выбирается локально: параллельные чаты не влияют друг на друга.
+        primary = self._model.removeprefix("models/") if self._native_gemini else self._model
+        backup = self._fallback_model or primary
+        model = primary
+        missing = set()
         async with aiohttp.ClientSession(timeout=self._timeout) as session:
-            return (await self._request(session, content, history)).strip()
+            for attempt in range(1, 4):
+                try:
+                    text = await self._request(session, content, history, model=model)
+                    return text.strip(), model, attempt
+                except (GeminiError, TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as error:
+                    if not self._native_gemini or attempt == 3 or isinstance(error, aiohttp.ClientSSLError):
+                        raise
+                    if isinstance(error, GeminiError):
+                        if error.status == 404:
+                            missing.add(model)
+                        elif error.status not in {408, 500, 502, 503, 504}:
+                            raise
+                    next_model = backup if model == primary else primary
+                    if next_model in missing:
+                        next_model = model
+                    if next_model in missing:
+                        raise
+                    log.warning("Gemini: сбой %s, попытка %d из 3 (%s)",
+                                getattr(error, "status", type(error).__name__), attempt + 1,
+                                "основная модель" if next_model == primary else "резервная модель")
+                    model = next_model
+                    await asyncio.sleep(2 ** (attempt - 1) + random.uniform(0, 0.5))
+        raise RuntimeError("Исчерпаны попытки Gemini")
 
     async def diagnose(self) -> str:
         try:
-            result = await self._complete("<message>Сколько будет два плюс два?</message>")
+            result, model, attempt = await self._complete("<message>Сколько будет два плюс два?</message>")
         except GeminiError as error:
             return str(error)
         except aiohttp.ClientResponseError as error:
@@ -170,7 +204,9 @@ class AiResponder:
             return "Ошибка соединения с API. Проверь сеть и AI_BASE_URL."
         except Exception:
             return "Не удалось разобрать ответ API. Проверь модель и формат API."
-        return "✅ ИИ вернул текст." if result else "API вернул пустой ответ."
+        if not result:
+            return "API вернул пустой ответ."
+        return f"✅ ИИ вернул текст. Модель {model}, попытка {attempt}."
 
     async def generate(self, name: str, text: str, history: History = ()) -> str | None:
         text = text.strip()[:MAX_INPUT_CHARS]
@@ -178,7 +214,7 @@ class AiResponder:
             return None
         content = f"Собеседника зовут {name or 'неизвестно'}.\n<message>\n{text}\n</message>"
         try:
-            out = await self._complete(content, history)
+            out, _, _ = await self._complete(content, history)
         except Exception as e:
             log.warning("ИИ недоступен, беру шаблон (%s, HTTP %s)", type(e).__name__, getattr(e, "status", "-"))
             return None

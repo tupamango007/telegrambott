@@ -49,6 +49,7 @@ class Config:
     ai_all_replies: bool = False
     ai_context_turns: int = 0
     ai_personality: str = ""
+    ai_fallback_model: str = "gemini-flash-lite-latest"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -87,6 +88,7 @@ class Config:
             ai_model=ai_model,
             ai_system_prompt=os.getenv("AI_SYSTEM_PROMPT", "").strip(),
             ai_context_turns=max(0, min(10, int(os.getenv("AI_CONTEXT_TURNS") or 0))),
+            ai_fallback_model=os.getenv("AI_FALLBACK_MODEL", "gemini-flash-lite-latest").strip(),
             ai_personality=os.getenv("AI_PERSONALITY", "").strip(),
             ai_all_replies=os.getenv("AI_ALL_REPLIES", "").strip().lower() in {"true", "1", "yes", "on"},
             ai_timeout_seconds=float(os.getenv("AI_TIMEOUT_SECONDS", "20")),

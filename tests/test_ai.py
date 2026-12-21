@@ -2,7 +2,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from bot.ai import AiResponder
+from bot.ai import AiResponder, GeminiError
 from bot.handlers import personalize_reply
 from bot.replies import Reply
 
@@ -23,7 +23,8 @@ async def test_extended_replies(key):
 
 
 @pytest.mark.asyncio
-async def test_fallback_and_stickers():
+async def test_fallback_and_stickers(monkeypatch):
+    monkeypatch.setattr("bot.ai.asyncio.sleep", AsyncMock())
     ai = AiResponder("gemini", "", None, "model", "", 10)
     ai._request = AsyncMock(side_effect=TimeoutError)
     sticker = Reply("sticker", "Привет")
@@ -31,16 +32,17 @@ async def test_fallback_and_stickers():
     ai._request.assert_not_called()
     original = Reply("default", "Принято")
     assert await personalize_reply(original, ai, "", "Отчёт готов", False) is original
-    ai._request.assert_awaited_once()
+    assert ai._request.await_count == 3
 
 
 @pytest.mark.asyncio
-async def test_diagnostics():
+async def test_diagnostics(monkeypatch):
+    monkeypatch.setattr("bot.ai.asyncio.sleep", AsyncMock())
     from aiohttp import ClientResponseError
 
     ai = AiResponder("gemini", "", None, "model", "", 10)
     ai._request = AsyncMock(side_effect=[
-        "4", "", TimeoutError(), ClientResponseError(None, (), status=429, message="private")
+        "4", "", TimeoutError(), TimeoutError(), TimeoutError(), ClientResponseError(None, (), status=429, message="private")
     ])
     assert "✅" in await ai.diagnose()
     assert "пустой" in await ai.diagnose()
@@ -94,3 +96,67 @@ async def test_continuous_chat(tmp_path, monkeypatch):
         assert len(ai._request.await_args.args[2]) == 2
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 401, 403, 429])
+async def test_permanent_error_is_not_retried(status):
+    ai = AiResponder("gemini", "", None, "primary", "", 10)
+    ai._request = AsyncMock(side_effect=GeminiError(status, {}))
+    assert str(status) in await ai.diagnose()
+    ai._request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("errors,models", [
+    ([GeminiError(503, {})], ["primary", "backup"]),
+    ([TimeoutError(), GeminiError(502, {})], ["primary", "backup", "primary"]),
+    ([GeminiError(404, {}), TimeoutError()], ["primary", "backup", "backup"]),
+    ([TimeoutError(), GeminiError(404, {})], ["primary", "backup", "primary"]),
+])
+async def test_model_recovery(errors, models, monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr("bot.ai.asyncio.sleep", sleep)
+    ai = AiResponder("gemini", "", None, "primary", "", 10, fallback_model="backup")
+    ai._request = AsyncMock(side_effect=[*errors, "4", "4"])
+    result = await ai.diagnose()
+    assert models[-1] in result and f"попытка {len(models)}" in result
+    assert [call.kwargs["model"] for call in ai._request.await_args_list] == models
+    assert sleep.await_count == len(errors)
+    assert "primary" in await ai.diagnose()
+
+
+@pytest.mark.asyncio
+async def test_history_preserved_on_retry(monkeypatch):
+    monkeypatch.setattr("bot.ai.asyncio.sleep", AsyncMock())
+    ai = AiResponder("gemini", "", None, "primary", "", 10, fallback_model="")
+    ai._request = AsyncMock(side_effect=[TimeoutError(), "ответ"])
+    history = (("вопрос", "ответ"),)
+    assert await ai.generate("", "ещё", history) == "ответ"
+    assert all(call.args[2] == history and call.kwargs["model"] == "primary"
+               for call in ai._request.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_native_fallback_endpoint(monkeypatch):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr("bot.ai.asyncio.sleep", AsyncMock())
+    client = MagicMock()
+    monkeypatch.setattr("bot.ai.aiohttp.ClientSession", client)
+    session = client.return_value.__aenter__.return_value
+    session.post = MagicMock()
+    responses = []
+    for status, body in [(503, {}), (200, {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})]:
+        request = MagicMock()
+        response = request.__aenter__.return_value
+        response.status = status
+        response.json = AsyncMock(return_value=body)
+        responses.append(request)
+    session.post.side_effect = responses
+    ai = AiResponder("gemini", "", None, "models/primary", "", 10)
+    assert await ai.generate("", "question", (("one", "two"),)) == "ok"
+    first, second = session.post.call_args_list
+    assert first.args[0].endswith("/models/primary:generateContent")
+    assert second.args[0].endswith("/models/gemini-flash-lite-latest:generateContent")
+    assert first.kwargs["json"] == second.kwargs["json"]

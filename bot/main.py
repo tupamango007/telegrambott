@@ -26,6 +26,7 @@ async def main() -> None:
             config.ai_system_prompt,
             config.ai_timeout_seconds,
             personality=config.ai_personality,
+            fallback_model=config.ai_fallback_model,
         )
         logging.getLogger(__name__).info("ИИ-ответы включены: %s, модель %s", config.ai_provider, config.ai_model)
 
