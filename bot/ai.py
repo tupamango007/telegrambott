@@ -1,6 +1,7 @@
 """Генерация автоответа через любой LLM API. Любая ошибка → None, и бот вернётся к шаблону."""
 
 import logging
+from urllib.parse import quote
 
 import aiohttp
 
@@ -27,10 +28,42 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 MAX_INPUT_CHARS = 2000
 DEFAULT_BASE_URLS = {
-    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com",
 }
+
+
+class GeminiError(Exception):
+    """Только локальные подсказки, без содержимого ответа или ключа."""
+
+    def __init__(self, status: int, data: object):
+        self.status = status
+        error = data.get("error") if isinstance(data, dict) else None
+        error = error if isinstance(error, dict) else {}
+        message = str(error.get("message", "")).lower()
+        details = error.get("details")
+        reasons = {str(d.get("reason")) for d in details if isinstance(d, dict)} if isinstance(details, list) else set()
+        if "leaked" in message:
+            hint = "Google сообщил об утечке ключа. Замени его в Google AI Studio и на хостинге."
+        elif "API_KEY_INVALID" in reasons or "api key not valid" in message or "api key expired" in message:
+            hint = "Google отклонил API-ключ. Проверь или замени ключ в BotHost."
+        elif "user location" in message or "unsupported region" in message:
+            hint = "Google не поддерживает регион сервера. Проверь доступность Gemini в регионе BotHost."
+        elif "SERVICE_DISABLED" in reasons:
+            hint = "Включи Generative Language API в проекте Google."
+        elif "billing" in message:
+            hint = "Проверь требования к оплате проекта Google."
+        elif status == 404 or "model" in message and status == 400:
+            hint = "Проверь AI_MODEL и поддержку generateContent для этой модели."
+        else:
+            hint = {
+                400: "Google отклонил параметры запроса. Проверь AI_MODEL и тип ключа.",
+                401: "Проверь API-ключ Gemini.",
+                403: "Проверь ограничения ключа и права проекта Google.",
+                429: "Проверь квоту и частоту запросов.",
+            }.get(status, "Проверь доступность Gemini API.")
+        super().__init__(f"Gemini HTTP {status} — {hint}")
 
 
 class AiResponder:
@@ -54,6 +87,33 @@ class AiResponder:
             messages.append({"role": "user", "content": f"<message>{incoming}</message>"})
             messages.append({"role": "assistant", "content": answer})
         messages.append({"role": "user", "content": user_content})
+        if self._provider == "gemini" and self._base_url == DEFAULT_BASE_URLS["gemini"]:
+            model = quote(self._model.removeprefix("models/"), safe="")
+            async with session.post(
+                f"{self._base_url}/models/{model}:generateContent",
+                headers={"x-goog-api-key": self._api_key},
+                allow_redirects=False,
+                json={
+                    "systemInstruction": {"parts": [{"text": self._system}]},
+                    "contents": [
+                        {"role": "model" if m["role"] == "assistant" else "user",
+                         "parts": [{"text": m["content"]}]}
+                        for m in messages
+                    ],
+                    "generationConfig": {"maxOutputTokens": 2048},
+                },
+            ) as resp:
+                if resp.status >= 300:
+                    try:
+                        data = await resp.json(content_type=None)
+                    except (ValueError, aiohttp.ClientError):
+                        data = None
+                    raise GeminiError(resp.status, data)
+                data = await resp.json()
+            candidates = data.get("candidates") or [{}]
+            parts = candidates[0].get("content", {}).get("parts", [])
+            return "".join(part.get("text", "") for part in parts if not part.get("thought"))
+
         if self._provider == "anthropic":
             async with session.post(
                 f"{self._base_url}/v1/messages",
@@ -93,6 +153,8 @@ class AiResponder:
     async def diagnose(self) -> str:
         try:
             result = await self._complete("<message>Сколько будет два плюс два?</message>")
+        except GeminiError as error:
+            return str(error)
         except aiohttp.ClientResponseError as error:
             hint = {
                 400: "проверь параметры запроса и ключ",
