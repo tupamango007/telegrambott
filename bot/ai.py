@@ -18,6 +18,7 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 MAX_INPUT_CHARS = 2000
 DEFAULT_BASE_URLS = {
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com",
 }
@@ -67,16 +68,28 @@ class AiResponder:
             data = await resp.json()
         return data["choices"][0]["message"]["content"] or ""
 
-    async def generate(self, name: str, text: str) -> list[str] | None:
+    async def generate(self, name: str, text: str, draft: str | None = None) -> list[str] | None:
         text = text.strip()[:MAX_INPUT_CHARS]
         if not text:
             return None
         user_content = f"Собеседника зовут {name or 'неизвестно'}.\n<message>\n{text}\n</message>"
+        instruction = (
+            "Учитывай конкретную тему и тон сообщения. Варьируй формулировки, "
+            "не начинай каждый ответ с приветствия или фразы о занятости."
+        )
+        if draft:
+            instruction += (
+                " Адаптируй черновик к сообщению, сохрани его смысл. "
+                "Не добавляй обещаний или фактов. Черновик: " + draft
+            )
+        user_content = instruction + "\n" + user_content
         try:
             async with aiohttp.ClientSession(timeout=self._timeout) as session:
                 out = (await self._request(session, user_content)).strip()
         except Exception as e:  # сеть, лимиты, неверный ключ, неожиданный ответ: бот не должен падать
-            log.warning("ИИ-ответ не получился, беру шаблон: %s", e)
+            log.warning("ИИ недоступен, беру шаблон (%s, HTTP %s)", type(e).__name__, getattr(e, "status", "-"))
             return None
         parts = [p.strip() for p in out.split("||") if p.strip()]
+        if not parts:
+            log.warning("ИИ вернул пустой ответ, беру шаблон")
         return parts[:3] or None

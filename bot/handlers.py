@@ -105,6 +105,22 @@ def format_notification(
     return "\n".join(lines).strip()
 
 
+async def personalize_reply(
+    reply: Reply, ai: AiResponder, name: str, text: str, all_replies: bool
+) -> Reply:
+    if not text.strip() or reply.key == "sticker":
+        return reply
+    if reply.key == "default":
+        generated = await ai.generate(name, text)
+    elif all_replies and reply.text:
+        generated = await ai.generate(name, text, draft=reply.text)
+    else:
+        return reply
+    if not generated:
+        return reply
+    return replace(reply, text=PART_SEPARATOR.join(generated), variant=None)
+
+
 def create_router(
     config: Config, storage: Storage, templates: TemplateStore, ai: AiResponder | None = None
 ) -> Router:
@@ -213,19 +229,16 @@ def create_router(
             elif reply is None:
                 status = "ответ не нужен"
 
-            # ИИ заменяет только текст ответа по умолчанию. Если API не ответил, остаётся шаблон.
-            if reply is not None and ai is not None and reply.key == "default" and not only_sticker:
-                generated = await ai.generate(name, text)
-                if generated:
-                    reply = replace(reply, text=PART_SEPARATOR.join(generated))
-
             if reply is not None:
+                template = reply
+                if ai is not None and not only_sticker:
+                    reply = await personalize_reply(reply, ai, name, text, config.ai_all_replies)
                 if not await send_reply(bot, chat_id, conn, reply, items[-1].message_id):
                     return  # владелец подключился к разговору
                 storage.mark_sent(chat_id, reply.key)
                 if reply.variant:
                     last_variant[chat_id] = reply.variant
-                log.info("Ответил в чат %s шаблоном %s", chat_id, reply.key)
+                log.info("Ответил в чат %s (%s, %s)", chat_id, reply.key, "шаблон" if reply is template else "ИИ")
 
         mode = config.notify_mode
         if mode == "off" or storage.is_paused(chat_id):

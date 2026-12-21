@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 
 
 NOTIFY_MODES = {"all", "replies", "important", "off"}
-AI_PROVIDERS = {"openai", "anthropic"}
+AI_PROVIDERS = {"openai", "anthropic", "gemini"}
 
 
 def _notify_mode(value: str | None) -> str:
@@ -46,6 +46,7 @@ class Config:
     ai_model: str = ""
     ai_system_prompt: str = ""
     ai_timeout_seconds: float = 20.0
+    ai_all_replies: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -72,5 +73,6 @@ class Config:
             ai_base_url=(os.getenv("AI_BASE_URL") or "").strip() or None,
             ai_model=ai_model,
             ai_system_prompt=os.getenv("AI_SYSTEM_PROMPT", "").strip(),
+            ai_all_replies=os.getenv("AI_ALL_REPLIES", "").strip().lower() in {"true", "1", "yes", "on"},
             ai_timeout_seconds=float(os.getenv("AI_TIMEOUT_SECONDS", "20")),
         )
