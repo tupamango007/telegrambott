@@ -4,7 +4,7 @@ import asyncio
 import html
 import logging
 import random
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from aiogram import Bot, F, Router
@@ -21,7 +21,7 @@ from aiogram.types import (
 from .ai import AiResponder
 from .context import ChatContext, History
 from .config import Config
-from .replies import PART_SEPARATOR, Reply, TemplateStore, choose_followup, choose_reply, is_important
+from .replies import Reply, TemplateStore, choose_followup, choose_reply, is_important
 from .storage import Connection, Storage
 
 log = logging.getLogger(__name__)
@@ -98,7 +98,8 @@ def format_notification(
         body = body[:NOTIFY_PREVIEW_LIMIT] + "…"
     lines = [head, html.escape(body), ""]
     if reply is not None:
-        texts = " / ".join(html.escape(m) for m in reply.messages)
+        preview = " / ".join(reply.messages)
+        texts = html.escape(preview[:1500] + ("…" if len(preview) > 1500 else ""))
         answer = " + ".join(p for p in (texts, reply.sticker and "[стикер]") if p)
         lines.append(f"🤖 Ответил: {answer}")
     elif status:
@@ -111,15 +112,10 @@ async def personalize_reply(
 ) -> Reply:
     if not text.strip() or reply.key == "sticker":
         return reply
-    if reply.key == "default":
-        generated = await ai.generate(name, text, history=history)
-    elif all_replies and reply.text:
-        generated = await ai.generate(name, text, draft=reply.text, history=history)
-    else:
+    if not all_replies and reply.key != "default":
         return reply
-    if not generated:
-        return reply
-    return replace(reply, text=PART_SEPARATOR.join(generated), variant=None)
+    generated = await ai.generate(name, text, history=history)
+    return Reply("ai", generated) if generated else reply
 
 
 def create_router(
@@ -220,7 +216,11 @@ def create_router(
             now = datetime.now(timezone.utc)
             cooldown = config.reply_cooldown_minutes * 60
             reply = choose_reply(tpl, text, name, now, only_sticker, avoid=last_variant.get(chat_id))
-            if reply is not None and storage.sent_recently(chat_id, reply.key, cooldown):
+            if reply is not None and ai is not None and not only_sticker:
+                reply = await personalize_reply(
+                    reply, ai, name, text, config.ai_all_replies, context.get((conn.id, chat_id))
+                )
+            if reply is not None and reply.key != "ai" and storage.sent_recently(chat_id, reply.key, cooldown):
                 # Собеседник пишет снова — один раз отвечаем уточнением («я тут, просто занят»),
                 # дальше молчим, чтобы не превращаться в спам.
                 followup = None
@@ -232,19 +232,15 @@ def create_router(
                 status = "ответ не нужен"
 
             if reply is not None:
-                template = reply
-                if ai is not None and not only_sticker:
-                    reply = await personalize_reply(
-                        reply, ai, name, text, config.ai_all_replies, context.get((conn.id, chat_id))
-                    )
                 if not await send_reply(bot, chat_id, conn, reply, items[-1].message_id):
                     return  # владелец подключился к разговору
-                if reply is not template and reply.text:
+                if reply.key == "ai" and reply.text:
                     context.remember((conn.id, chat_id), text, reply.text)
-                storage.mark_sent(chat_id, reply.key)
+                else:
+                    storage.mark_sent(chat_id, reply.key)
                 if reply.variant:
                     last_variant[chat_id] = reply.variant
-                log.info("Ответил в чат %s (%s, %s)", chat_id, reply.key, "шаблон" if reply is template else "ИИ")
+                log.info("Ответил в чат %s (%s, %s)", chat_id, reply.key, "ИИ" if reply.key == "ai" else "шаблон")
 
         mode = config.notify_mode
         if mode == "off" or storage.is_paused(chat_id):
@@ -341,6 +337,7 @@ def create_router(
             "Команды:\n"
             "/on — включить автоответы\n"
             "/off — выключить автоответы\n"
+            "/aitest — проверить соединение с ИИ\n"
             "/status — текущее состояние\n"
             "/ignore <code>chat_id</code> — не отвечать в этом чате\n"
             "/unignore <code>chat_id</code> — снова отвечать в этом чате\n\n"
@@ -356,6 +353,15 @@ def create_router(
             return
         storage.set_enabled(command.command == "on")
         await message.answer("✅ Автоответы включены" if storage.is_enabled() else "⏸ Автоответы выключены")
+
+    @router.message(private_chat, Command("aitest"))
+    async def cmd_aitest(message: Message) -> None:
+        if not is_owner(message.from_user.id):
+            return
+        if ai is None:
+            await message.answer("ИИ выключен. Для API_KEY задай AI_PROVIDER=gemini или используй GEMINI_API_KEY.")
+            return
+        await message.answer(await ai.diagnose())
 
     @router.message(private_chat, Command("status"))
     async def cmd_status(message: Message) -> None:

@@ -90,6 +90,9 @@ class Reply:
     def messages(self) -> list[str]:
         if not self.text:
             return []
+        if self.key == "ai":
+            # В коде || может быть оператором, а пробелы в начале строки значимы.
+            return [self.text[i:i + 4000] for i in range(0, len(self.text), 4000)]
         return [p.strip() for p in self.text.split(PART_SEPARATOR) if p.strip()]
 
 
