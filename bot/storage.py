@@ -24,6 +24,12 @@ CREATE TABLE IF NOT EXISTS sent_replies (
     sent_at  REAL NOT NULL,
     PRIMARY KEY (chat_id, key)
 );
+CREATE TABLE IF NOT EXISTS reactions (
+    owner_id INTEGER NOT NULL,
+    emotion TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    PRIMARY KEY (owner_id, emotion)
+);
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -122,3 +128,13 @@ class Storage:
     def is_enabled(self) -> bool:
         row = self._db.execute("SELECT value FROM settings WHERE key = 'enabled'").fetchone()
         return row is None or row[0] == "1"
+
+    def set_reaction(self, owner_id: int, emotion: str, file_id: str | None) -> None:
+        with self._db:
+            if file_id is None:
+                self._db.execute("DELETE FROM reactions WHERE owner_id=? AND emotion=?", (owner_id, emotion))
+            else:
+                self._db.execute("INSERT OR REPLACE INTO reactions VALUES (?, ?, ?)", (owner_id, emotion, file_id))
+
+    def reactions(self, owner_id: int) -> dict[str, str]:
+        return dict(self._db.execute("SELECT emotion, file_id FROM reactions WHERE owner_id=?", (owner_id,)))

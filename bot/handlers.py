@@ -4,6 +4,7 @@ import asyncio
 import html
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -41,6 +42,8 @@ CONTENT_LABELS = {
 }
 NOTIFY_PREVIEW_LIMIT = 1500
 PAUSE_BUTTON_MINUTES = 60
+EMOTIONS = ("смех", "радость", "смущение", "сарказм", "забота", "удивление", "обида", "любовь")
+STICKER_TAG = re.compile(r"(?m)^[ \t]*\[\[sticker:([^\]\n]*)\]\][ \t]*$")
 
 # «Человеческий» ритм ответа
 TYPING_CHARS_PER_SECOND = (4.0, 7.0)  # скорость набора на телефоне
@@ -110,15 +113,26 @@ def format_notification(
 
 
 async def personalize_reply(
-    reply: Reply, ai: AiResponder, name: str, text: str, all_replies: bool, history: History = ()
+    reply: Reply, ai: AiResponder, name: str, text: str, all_replies: bool, history: History = (),
+    reactions: dict[str, str] | None = None,
 ) -> Reply:
     if not text.strip() or reply.key == "sticker":
         return reply
     if not all_replies and reply.key != "default":
         return reply
-    generated, source = await ai.generate_with_source(name, text, history=history)
+    available = reactions or {}
+    emotions = tuple(e for e in EMOTIONS if e in available)
+    generated, source = await ai.generate_with_source(name, text, history=history, emotions=emotions)
     if generated:
-        return Reply(source, generated)
+        tags = STICKER_TAG.findall(generated)
+        clean = STICKER_TAG.sub("", generated).strip()
+        if clean:
+            sticker = None
+            if len(tags) == 1 and STICKER_TAG.fullmatch(generated.strip().splitlines()[-1]):
+                emotion = tags[0].strip().lower()
+                if emotion in emotions:
+                    sticker = available[emotion]
+            return Reply(source, clean, sticker)
     return Reply("offline", random.choice((
         "Ну вот, связь опять капризничает. Попробуй чуть позже, ладно?",
         "Эх, техника подвела. Давай ещё раз через минутку?",
@@ -215,7 +229,15 @@ def create_router(
             await show_action(bot, chat_id, conn, "choose_sticker", random.uniform(1.0, 2.5))
             if why_not_reply(chat_id, conn):
                 return sent
-            await bot.send_sticker(chat_id, reply.sticker, business_connection_id=conn.id)
+            try:
+                await bot.send_sticker(chat_id, reply.sticker, business_connection_id=conn.id)
+            except TelegramAPIError:
+                if not sent:
+                    raise
+                log.warning("Текст доставлен, отправить стикер не удалось")
+                return True
+            if reply.key in {"ai", "groq"}:
+                storage.mark_sent(chat_id, "ai_sticker")
             sent = True
         return sent
 
@@ -244,7 +266,8 @@ def create_router(
             reply = choose_reply(tpl, text, name, now, only_sticker, avoid=last_variant.get(chat_id))
             if reply is not None and ai is not None and not only_sticker:
                 reply = await personalize_reply(
-                    reply, ai, name, text, config.ai_all_replies, context.get((conn.id, chat_id))
+                    reply, ai, name, text, config.ai_all_replies, context.get((conn.id, chat_id)),
+                    reactions={} if storage.sent_recently(chat_id, "ai_sticker", 120) else storage.reactions(conn.owner_id),
                 )
             source = reply.key if reply else ""
             if source == "offline":
@@ -378,6 +401,7 @@ def create_router(
             "Команды:\n"
             "/on — включить автоответы\n"
             "/off — выключить автоответы\n"
+            "/stickers — настроить стикеры по эмоциям\n"
             "/groqtest — проверить резервный Groq\n"
             "/aitest — проверить соединение с ИИ\n"
             "/status — текущее состояние\n"
@@ -438,11 +462,37 @@ def create_router(
         storage.set_ignored(chat_id, ignored)
         await message.answer(f"Чат {chat_id}: " + ("бот не отвечает" if ignored else "бот снова отвечает"))
 
+    @router.message(private_chat, Command("sticker", "stickers", "unsticker"))
+    async def cmd_reactions(message: Message, command: CommandObject) -> None:
+        owner = message.from_user.id
+        if not is_owner(owner):
+            return
+        emotion = (command.args or "").strip().lower()
+        if command.command == "stickers" or emotion not in EMOTIONS:
+            active = ", ".join(sorted(storage.reactions(owner))) or "нет"
+            await message.answer(
+                "Эмоции: " + ", ".join(EMOTIONS) + "\nНазначены: " + active
+                + "\nОтветь на свой стикер командой /sticker смех. "
+                "Новая привязка заменит старую. Удалить — /unsticker смех."
+            )
+            return
+        if command.command == "unsticker":
+            storage.set_reaction(owner, emotion, None)
+            await message.answer(f"Стикер для эмоции «{emotion}» отключён.")
+            return
+        original = message.reply_to_message
+        if not original or not original.sticker or original.sticker.type != "regular":
+            await message.answer("Отправь обычный стикер и ответь на него командой /sticker " + emotion)
+            return
+        storage.set_reaction(owner, emotion, original.sticker.file_id)
+        await message.answer(f"Стикер сохранён для эмоции «{emotion}».")
+
     @router.message(private_chat, F.sticker)
     async def on_sticker_in_private(message: Message) -> None:
         # ID стикера не секрет — показываем всем, чтобы не зависеть от того, узнал ли бот владельца.
         file_id = message.sticker.file_id
         await message.answer(
+            "Для реакции ответь на свой стикер командой /sticker смех. Список — /stickers.\n\n"
             f"ID стикера:\n<code>{file_id}</code>\n\n"
             "Добавьте его в replies.toml, например:\n"
             f'<pre>[on_sticker]\nstickers = ["{file_id}"]</pre>',
