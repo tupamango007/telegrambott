@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     BusinessConnection,
@@ -55,6 +55,7 @@ class Incoming:
     display: str  # как показать сообщение в оповещении
     is_sticker: bool
     message_id: int = 0
+    is_animation: bool = False
 
 
 def message_text(message: Message) -> str:
@@ -65,7 +66,7 @@ def incoming_from_message(message: Message) -> Incoming:
     text = message_text(message)
     label = CONTENT_LABELS.get(message.content_type, "") if not message.text else ""
     display = " ".join(p for p in (label, text) if p) or f"[{message.content_type}]"
-    return Incoming(text, display, message.sticker is not None, message.message_id)
+    return Incoming(text, display, message.sticker is not None, message.message_id, message.animation is not None)
 
 
 def connection_from_telegram(bc: BusinessConnection) -> Connection:
@@ -235,6 +236,8 @@ def create_router(
 
         reply: Reply | None = None
         status = why_not_reply(chat_id, conn)
+        if status is None and not text.strip() and all(i.is_animation for i in items):
+            status = "гифка без подписи"
         if status is None:
             now = datetime.now(timezone.utc)
             cooldown = config.reply_cooldown_minutes * 60
@@ -343,9 +346,18 @@ def create_router(
         else:
             storage.set_ignored(chat_id, action == "ignore")
             answer = "Бот больше не отвечает в этом чате" if action == "ignore" else "Бот снова отвечает в этом чате"
-        if isinstance(callback.message, Message):
-            await callback.message.edit_reply_markup(reply_markup=chat_keyboard(chat_id, storage.is_ignored(chat_id)))
         await callback.answer(answer)
+        if action == "pause" or not isinstance(callback.message, Message):
+            return
+        keyboard = chat_keyboard(chat_id, storage.is_ignored(chat_id))
+        if callback.message.reply_markup == keyboard:
+            return
+        try:
+            await callback.message.edit_reply_markup(reply_markup=keyboard)
+        except TelegramBadRequest as error:
+            # При двойном нажатии Telegram уже мог применить первое изменение.
+            if "message is not modified" not in error.message.lower():
+                raise
 
     # --- команды владельца в личном чате с ботом ---
 
