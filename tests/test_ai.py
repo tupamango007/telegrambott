@@ -209,3 +209,51 @@ async def test_no_forward_on_rejection(status):
     ai.groq._request = AsyncMock()
     assert await ai.generate("A", "text") is None
     ai.groq._request.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_groq_model_discovery_and_cache():
+    from unittest.mock import MagicMock
+
+    ai = AiResponder("gemini", "", None, "main", "", 10, groq_api_key="test", groq_model="old")
+    session = MagicMock()
+    listing = session.get.return_value.__aenter__.return_value
+    listing.status = 200
+    listing.json = AsyncMock(return_value={"data": [
+        {"id": "whisper"}, {"id": "llama-3.1-8b-instant", "active": False}, {"id": "openai/gpt-oss-20b"}
+    ]})
+    bad, good = MagicMock(), MagicMock()
+    bad.__aenter__.return_value.status = 404
+    bad.__aenter__.return_value.json = AsyncMock(return_value={"error": {"code": "model_not_found"}})
+    good.__aenter__.return_value.status = 200
+    good.__aenter__.return_value.raise_for_status = MagicMock()
+    good.__aenter__.return_value.json = AsyncMock(return_value={"choices": [{"message": {"content": "ok"}}]})
+    session.post.side_effect = [bad, good, good]
+    for attempt in (2, 1):
+        assert await ai.groq._groq_complete(session, "hello", ()) == ("ok", "openai/gpt-oss-20b", attempt)
+    session.get.assert_called_once_with("https://api.groq.com/openai/v1/models",
+                                        headers={"Authorization": "Bearer test"}, allow_redirects=False)
+    assert [c.kwargs["json"]["model"] for c in session.post.call_args_list] == [
+        "old", "openai/gpt-oss-20b", "openai/gpt-oss-20b"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 404])
+async def test_groq_diagnose_error(status):
+    from unittest.mock import MagicMock, patch
+    from aiohttp import ClientResponseError
+
+    ai = AiResponder("gemini", "", None, "main", "", 10, groq_api_key="test")
+    ai.groq._request = AsyncMock(side_effect=ClientResponseError(None, (), status=status, message="secret"))
+    session = MagicMock()
+    session.get.return_value.__aenter__.return_value.status = 404
+    with patch("bot.ai.aiohttp.ClientSession") as client:
+        client.return_value.__aenter__.return_value = session
+        result = await ai.groq.diagnose()
+    assert "Groq" in result and "secret" not in result
+    if status == 401:
+        session.get.assert_not_called()
+        assert "GROQ_API_KEY" in result
+    else:
+        assert "/models" in result
