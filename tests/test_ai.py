@@ -31,7 +31,8 @@ async def test_fallback_and_stickers(monkeypatch):
     assert await personalize_reply(sticker, ai, "", "текст", True) is sticker
     ai._request.assert_not_called()
     original = Reply("default", "Принято")
-    assert await personalize_reply(original, ai, "", "Отчёт готов", False) is original
+    offline = await personalize_reply(original, ai, "", "Отчёт готов", False)
+    assert offline.key == "offline" and offline.text != original.text
     assert ai._request.await_count == 3
 
 
@@ -52,7 +53,8 @@ async def test_diagnostics(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_continuous_chat(tmp_path, monkeypatch):
+@pytest.mark.parametrize("outage", [False, True])
+async def test_continuous_chat(tmp_path, monkeypatch, outage):
     import asyncio
     from datetime import datetime
     from pathlib import Path
@@ -68,7 +70,7 @@ async def test_continuous_chat(tmp_path, monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test")
     monkeypatch.setenv("AI_ALL_REPLIES", "true")
     monkeypatch.setenv("AI_CONTEXT_TURNS", "3")
-    monkeypatch.setenv("NOTIFY_OWNER", "off")
+    monkeypatch.setenv("NOTIFY_OWNER", "important" if outage else "off")
     monkeypatch.setattr("bot.handlers.MAX_TYPING_SECONDS", 0)
     store = Storage(tmp_path / "test.db")
     store.save_connection(Connection("c", 2, 2, True, True))
@@ -76,6 +78,8 @@ async def test_continuous_chat(tmp_path, monkeypatch):
     store.mark_sent(1, "followup")
     ai = AiResponder("gemini", "", None, "model", "", 10)
     ai._request = AsyncMock(return_value='print("Hello, World!")')
+    if outage:
+        ai._request = AsyncMock(side_effect=TimeoutError)
     bot = AsyncMock()
     router = create_router(Config.from_env(), store, TemplateStore(Path("replies.example.toml")), ai)
     receive = router.business_message.handlers[0].callback
@@ -91,6 +95,12 @@ async def test_continuous_chat(tmp_path, monkeypatch):
                                   business_connection_id="c", text="Напиши Hello World на Python")
                 await receive(message, bot)
                 await tasks[-1]
+        if outage:
+            reply, alert = bot.send_message.await_args_list
+            assert reply.args[0] == 1
+            assert alert.args[0] == 2 and "/aitest" in alert.args[1]
+            assert ai._request.await_count == 3
+            return
         assert bot.send_message.await_count == 3
         assert bot.send_message.await_args.args[1] == 'print("Hello, World!")'
         assert len(ai._request.await_args.args[2]) == 2
@@ -160,3 +170,42 @@ async def test_native_fallback_endpoint(monkeypatch):
     assert first.args[0].endswith("/models/primary:generateContent")
     assert second.args[0].endswith("/models/gemini-flash-lite-latest:generateContent")
     assert first.kwargs["json"] == second.kwargs["json"]
+
+
+@pytest.mark.asyncio
+async def test_groq_routing_and_recovery(monkeypatch):
+    from unittest.mock import MagicMock, patch
+
+    monkeypatch.setattr("bot.ai.asyncio.sleep", AsyncMock())
+    clock = MagicMock()
+    clock.monotonic.return_value = 10
+    monkeypatch.setattr("bot.ai.time", clock)
+    ai = AiResponder("gemini", "primary-test", None, "main", "", 60, groq_api_key="backup-test")
+    assert ai._timeout.total == 15
+    ai._request = AsyncMock(side_effect=[TimeoutError(), GeminiError(503, {}), "recovered"])
+    session = MagicMock()
+    response = session.post.return_value.__aenter__.return_value
+    response.raise_for_status = MagicMock()
+    response.json = AsyncMock(return_value={"choices": [{"message": {"content": "answer"}}]})
+    with patch("bot.ai.aiohttp.ClientSession") as client:
+        client.return_value.__aenter__.return_value = session
+        for _ in range(2):
+            assert await ai.generate_with_source("A", "test", (("one", "two"),)) == ("answer", "groq")
+        assert ai._request.await_count == 2
+        call = session.post.call_args
+        assert call.args[0] == "https://api.groq.com/openai/v1/chat/completions"
+        assert call.kwargs["headers"] == {"Authorization": "Bearer backup-test"}
+        assert call.kwargs["json"]["messages"][2]["content"] == "two"
+        clock.monotonic.return_value += 61
+        assert await ai.generate_with_source("A", "test") == ("recovered", "ai")
+        assert session.post.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 403, 429])
+async def test_no_forward_on_rejection(status):
+    ai = AiResponder("gemini", "", None, "main", "", 10, groq_api_key="test")
+    ai._request = AsyncMock(side_effect=GeminiError(status, {}))
+    ai.groq._request = AsyncMock()
+    assert await ai.generate("A", "text") is None
+    ai.groq._request.assert_not_called()

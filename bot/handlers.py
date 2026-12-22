@@ -4,6 +4,7 @@ import asyncio
 import html
 import logging
 import random
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -114,8 +115,14 @@ async def personalize_reply(
         return reply
     if not all_replies and reply.key != "default":
         return reply
-    generated = await ai.generate(name, text, history=history)
-    return Reply("ai", generated) if generated else reply
+    generated, source = await ai.generate_with_source(name, text, history=history)
+    if generated:
+        return Reply(source, generated)
+    return Reply("offline", random.choice((
+        "Ну вот, связь опять капризничает. Попробуй чуть позже, ладно?",
+        "Эх, техника подвела. Давай ещё раз через минутку?",
+        "Вот же ж… Сейчас не получается ответить. Попробуй чуть позже.",
+    )))
 
 
 def create_router(
@@ -123,6 +130,22 @@ def create_router(
 ) -> Router:
     router = Router()
     context = ChatContext(config.ai_context_turns)
+    alerts: dict[tuple[int, str], float] = {}
+
+    async def alert_owner(bot: Bot, owner: int, source: str) -> None:
+        if config.notify_mode == "off" or source not in {"groq", "offline"}:
+            return
+        now = time.monotonic()
+        if alerts.get((owner, source), 0) > now:
+            return
+        alerts[owner, source] = now + 300
+        notice = ("⚠️ Gemini временно недоступен. Ответил Groq." if source == "groq" else
+                  "⚠️ ИИ не ответил. Включён локальный ответ. Проверь /aitest.")
+        try:
+            await bot.send_message(owner, notice)
+        except TelegramAPIError:
+            log.warning("Не удалось уведомить владельца о сбое ИИ")
+
     pending: dict[int, asyncio.Task] = {}
     # Сообщения собеседника, пришедшие за время ожидания перед ответом.
     unanswered: dict[int, list[Incoming]] = {}
@@ -220,7 +243,12 @@ def create_router(
                 reply = await personalize_reply(
                     reply, ai, name, text, config.ai_all_replies, context.get((conn.id, chat_id))
                 )
-            if reply is not None and reply.key != "ai" and storage.sent_recently(chat_id, reply.key, cooldown):
+            source = reply.key if reply else ""
+            if source == "offline":
+                if storage.sent_recently(chat_id, "offline", 60):
+                    reply = None
+                    status = "ИИ временно недоступен"
+            elif reply is not None and reply.key not in {"ai", "groq"} and storage.sent_recently(chat_id, reply.key, cooldown):
                 # Собеседник пишет снова — один раз отвечаем уточнением («я тут, просто занят»),
                 # дальше молчим, чтобы не превращаться в спам.
                 followup = None
@@ -234,13 +262,14 @@ def create_router(
             if reply is not None:
                 if not await send_reply(bot, chat_id, conn, reply, items[-1].message_id):
                     return  # владелец подключился к разговору
-                if reply.key == "ai" and reply.text:
+                if reply.key in {"ai", "groq"} and reply.text:
                     context.remember((conn.id, chat_id), text, reply.text)
                 else:
                     storage.mark_sent(chat_id, reply.key)
                 if reply.variant:
                     last_variant[chat_id] = reply.variant
-                log.info("Ответил в чат %s (%s, %s)", chat_id, reply.key, "ИИ" if reply.key == "ai" else "шаблон")
+                log.info("Ответил в чат %s (%s)", chat_id, reply.key)
+            await alert_owner(bot, conn.owner_chat_id, source)
 
         mode = config.notify_mode
         if mode == "off" or storage.is_paused(chat_id):
@@ -337,6 +366,7 @@ def create_router(
             "Команды:\n"
             "/on — включить автоответы\n"
             "/off — выключить автоответы\n"
+            "/groqtest — проверить резервный Groq\n"
             "/aitest — проверить соединение с ИИ\n"
             "/status — текущее состояние\n"
             "/ignore <code>chat_id</code> — не отвечать в этом чате\n"
@@ -353,6 +383,15 @@ def create_router(
             return
         storage.set_enabled(command.command == "on")
         await message.answer("✅ Автоответы включены" if storage.is_enabled() else "⏸ Автоответы выключены")
+
+    @router.message(private_chat, Command("groqtest"))
+    async def cmd_groqtest(message: Message) -> None:
+        if not is_owner(message.from_user.id):
+            return
+        if ai is None or ai.groq is None:
+            await message.answer("Резерв Groq выключен. Нужны прямой Gemini и GROQ_API_KEY.")
+            return
+        await message.answer(await ai.groq.diagnose())
 
     @router.message(private_chat, Command("aitest"))
     async def cmd_aitest(message: Message) -> None:

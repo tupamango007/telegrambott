@@ -26,6 +26,8 @@ async def main() -> None:
             config.ai_system_prompt,
             config.ai_timeout_seconds,
             personality=config.ai_personality,
+            groq_api_key=config.groq_api_key,
+            groq_model=config.groq_model,
             fallback_model=config.ai_fallback_model,
         )
         logging.getLogger(__name__).info("ИИ-ответы включены: %s, модель %s", config.ai_provider, config.ai_model)

@@ -1,8 +1,8 @@
-"""Генерация автоответа через любой LLM API. Любая ошибка → None, и бот вернётся к шаблону."""
+"""Генерация ответов и переключение между доступными моделями ИИ."""
 
 import asyncio
 import logging
-import random
+import time
 from urllib.parse import quote
 
 import aiohttp
@@ -73,6 +73,8 @@ class AiResponder:
         self, provider: str, api_key: str, base_url: str | None, model: str, system_prompt: str, timeout: float,
         personality: str = "",
         fallback_model: str = "gemini-flash-lite-latest",
+        groq_api_key: str = "",
+        groq_model: str = "llama-3.1-8b-instant",
     ) -> None:
         self._provider = provider
         self._api_key = api_key
@@ -84,7 +86,16 @@ class AiResponder:
         style = personality.strip() or ("" if system_prompt else DEFAULT_PERSONALITY)
         if style:
             self._system += "\nСтиль общения: " + style
+        self._paused_until: dict[str, float] = {}
+        if self._native_gemini:
+            timeout = min(timeout, 15) if timeout > 0 else 15
         self._timeout = aiohttp.ClientTimeout(total=timeout)
+        self.groq = None
+        if self._native_gemini and groq_api_key:
+            self.groq = AiResponder(
+                "openai", groq_api_key, "https://api.groq.com/openai/v1",
+                groq_model, self._system, timeout,
+            )
 
     async def _request(
         self, session: aiohttp.ClientSession, user_content: str, history: History = (), *, model: str | None = None
@@ -140,6 +151,7 @@ class AiResponder:
         async with session.post(
             f"{self._base_url}/chat/completions",
             headers={"Authorization": f"Bearer {self._api_key}"},
+            allow_redirects=False,
             json={
                 "model": self._model,
                 "max_tokens": 2048,
@@ -153,40 +165,61 @@ class AiResponder:
             data = await resp.json()
         return data["choices"][0]["message"]["content"] or ""
 
-    async def _complete(self, content: str, history: History = ()) -> tuple[str, str, int]:
-        # Модель выбирается локально: параллельные чаты не влияют друг на друга.
+    async def _complete(
+        self, content: str, history: History = (), *, probe: bool = False
+    ) -> tuple[str, str, int]:
         primary = self._model.removeprefix("models/") if self._native_gemini else self._model
         backup = self._fallback_model or primary
-        model = primary
+        models = [primary]
+        if self._native_gemini:
+            models = list(dict.fromkeys([primary, backup]))
+            if not probe:
+                now = time.monotonic()
+                models = [m for m in models if self._paused_until.get(m, 0) <= now]
+            if models and not self.groq:
+                # Без другого провайдера сохраняем до трёх попыток в рамках запроса.
+                models = (models * 3)[:3]
         missing = set()
+        previous = None
+        attempt = 0
         async with aiohttp.ClientSession(timeout=self._timeout) as session:
-            for attempt in range(1, 4):
+            for model in models:
+                if model in missing:
+                    model = next(m for m in models if m not in missing)
+                if attempt:
+                    await asyncio.sleep(0.25 if model != previous else 1)
+                previous = model
+                attempt += 1
                 try:
                     text = await self._request(session, content, history, model=model)
+                    self._paused_until.pop(model, None)
                     return text.strip(), model, attempt
                 except (GeminiError, TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as error:
-                    if not self._native_gemini or attempt == 3 or isinstance(error, aiohttp.ClientSSLError):
+                    if not self._native_gemini or isinstance(error, aiohttp.ClientSSLError):
                         raise
                     if isinstance(error, GeminiError):
                         if error.status == 404:
                             missing.add(model)
                         elif error.status not in {408, 500, 502, 503, 504}:
                             raise
-                    next_model = backup if model == primary else primary
-                    if next_model in missing:
-                        next_model = model
-                    if next_model in missing:
+                    self._paused_until[model] = time.monotonic() + 60
+                    log.warning("Gemini: сбой %s, попытка %d, пауза модели 60 с",
+                                getattr(error, "status", type(error).__name__), attempt)
+                    if missing.issuperset(models):
+                        if self.groq:
+                            break
                         raise
-                    log.warning("Gemini: сбой %s, попытка %d из 3 (%s)",
-                                getattr(error, "status", type(error).__name__), attempt + 1,
-                                "основная модель" if next_model == primary else "резервная модель")
-                    model = next_model
-                    await asyncio.sleep(2 ** (attempt - 1) + random.uniform(0, 0.5))
-        raise RuntimeError("Исчерпаны попытки Gemini")
+                    if not self.groq and attempt == len(models):
+                        raise
+            if self.groq:
+                log.warning("Gemini временно недоступен, пробую Groq")
+                text = await self.groq._request(session, content, history)
+                return text.strip(), "Groq/" + self.groq._model, attempt + 1
+        raise RuntimeError("Все модели Gemini на паузе")
 
     async def diagnose(self) -> str:
         try:
-            result, model, attempt = await self._complete("<message>Сколько будет два плюс два?</message>")
+            result, model, attempt = await self._complete("<message>Сколько будет два плюс два?</message>", probe=True)
         except GeminiError as error:
             return str(error)
         except aiohttp.ClientResponseError as error:
@@ -208,16 +241,20 @@ class AiResponder:
             return "API вернул пустой ответ."
         return f"✅ ИИ вернул текст. Модель {model}, попытка {attempt}."
 
-    async def generate(self, name: str, text: str, history: History = ()) -> str | None:
+    async def generate_with_source(self, name: str, text: str, history: History = ()) -> tuple[str | None, str]:
         text = text.strip()[:MAX_INPUT_CHARS]
         if not text:
-            return None
+            return None, "offline"
         content = f"Собеседника зовут {name or 'неизвестно'}.\n<message>\n{text}\n</message>"
         try:
-            out, _, _ = await self._complete(content, history)
+            out, model, _ = await self._complete(content, history)
         except Exception as e:
-            log.warning("ИИ недоступен, беру шаблон (%s, HTTP %s)", type(e).__name__, getattr(e, "status", "-"))
-            return None
+            log.warning("ИИ недоступен, локальный ответ (%s, HTTP %s)", type(e).__name__, getattr(e, "status", "-"))
+            return None, "offline"
         if not out:
-            log.warning("ИИ вернул пустой ответ, беру шаблон")
-        return out or None
+            log.warning("ИИ вернул пустой ответ, локальный ответ")
+            return None, "offline"
+        return out, "groq" if model.startswith("Groq/") else "ai"
+
+    async def generate(self, name: str, text: str, history: History = ()) -> str | None:
+        return (await self.generate_with_source(name, text, history))[0]
