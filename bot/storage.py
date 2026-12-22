@@ -1,11 +1,18 @@
 """SQLite-хранилище: бизнес-подключения, состояние чатов и настройки."""
 
+import json
 import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .context import History, extract_facts
+
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS memories (
+    owner INTEGER, connection TEXT, chat INTEGER, turns TEXT NOT NULL, facts TEXT NOT NULL,
+    PRIMARY KEY (owner, connection, chat)
+);
 CREATE TABLE IF NOT EXISTS connections (
     id           TEXT PRIMARY KEY,
     owner_id     INTEGER NOT NULL,
@@ -23,6 +30,10 @@ CREATE TABLE IF NOT EXISTS sent_replies (
     key      TEXT NOT NULL,
     sent_at  REAL NOT NULL,
     PRIMARY KEY (chat_id, key)
+);
+CREATE TABLE IF NOT EXISTS extra_stickers (
+    owner_id INTEGER, emotion TEXT, file_id TEXT,
+    PRIMARY KEY (owner_id, emotion, file_id)
 );
 CREATE TABLE IF NOT EXISTS reactions (
     owner_id INTEGER NOT NULL,
@@ -131,6 +142,7 @@ class Storage:
 
     def set_reaction(self, owner_id: int, emotion: str, file_id: str | None) -> None:
         with self._db:
+            self._db.execute("DELETE FROM extra_stickers WHERE owner_id=? AND emotion=?", (owner_id, emotion))
             if file_id is None:
                 self._db.execute("DELETE FROM reactions WHERE owner_id=? AND emotion=?", (owner_id, emotion))
             else:
@@ -138,3 +150,59 @@ class Storage:
 
     def reactions(self, owner_id: int) -> dict[str, str]:
         return dict(self._db.execute("SELECT emotion, file_id FROM reactions WHERE owner_id=?", (owner_id,)))
+
+    def preferences(self, owner: int) -> dict:
+        row = self._db.execute("SELECT value FROM settings WHERE key=?", (f"panel:{owner}",)).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def configure(self, owner: int, **changes) -> None:
+        prefs = self.preferences(owner)
+        prefs.update(changes)
+        with self._db:
+            if "memory" in changes:
+                self._db.execute("DELETE FROM memories WHERE owner=?", (owner,))
+                prefs["revision"] = prefs.get("revision", 0) + 1
+            self._db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
+                             (f"panel:{owner}", json.dumps(prefs)))
+
+    def recall(self, owner: int, connection: str, chat: int) -> History:
+        row = self._db.execute("SELECT turns FROM memories WHERE owner=? AND connection=? AND chat=?",
+                               (owner, connection, chat)).fetchone()
+        return tuple(map(tuple, json.loads(row[0]))) if row else ()
+
+    def facts(self, owner: int, connection: str, chat: int) -> dict[str, str]:
+        row = self._db.execute("SELECT facts FROM memories WHERE owner=? AND connection=? AND chat=?",
+                               (owner, connection, chat)).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def remember(self, owner: int, connection: str, chat: int, revision: int,
+                 turns: int, text: str, answer: str) -> None:
+        prefs = self.preferences(owner)
+        if not turns or not prefs.get("memory") or prefs.get("revision") != revision:
+            return
+        history = self.recall(owner, connection, chat) + ((text[:350], answer[:350]),)
+        facts = self.facts(owner, connection, chat) | extract_facts(text)
+        with self._db:
+            self._db.execute("INSERT OR REPLACE INTO memories VALUES (?,?,?,?,?)",
+                             (owner, connection, chat, json.dumps(history[-min(6, turns):], ensure_ascii=False),
+                              json.dumps(facts, ensure_ascii=False)))
+
+    def connections_for(self, owner):
+        return {r[0] for r in self._db.execute("SELECT id FROM connections WHERE owner_id=?", (owner,))}
+
+    def active_owner(self, owner):
+        return bool(self._db.execute("SELECT 1 FROM connections WHERE owner_id=? AND is_enabled=1", (owner,)).fetchone())
+
+    def add_sticker(self, owner: int, emotion: str, file_id: str) -> None:
+        primary = self.reactions(owner).get(emotion)
+        if not primary:
+            self.set_reaction(owner, emotion, file_id)
+        elif primary != file_id:
+            with self._db:
+                self._db.execute("INSERT OR IGNORE INTO extra_stickers VALUES (?,?,?)", (owner, emotion, file_id))
+
+    def sticker_choices(self, owner: int) -> dict[str, list[str]]:
+        result = {key: [value] for key, value in self.reactions(owner).items()}
+        for emotion, file_id in self._db.execute("SELECT emotion,file_id FROM extra_stickers WHERE owner_id=?", (owner,)):
+            result[emotion].append(file_id)
+        return result

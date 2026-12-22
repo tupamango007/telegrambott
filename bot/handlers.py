@@ -20,6 +20,7 @@ from aiogram.types import (
     Message,
 )
 
+from .panel import EMOJI, mood_for, options, panel
 from .ai import AiResponder
 from .context import ChatContext, History
 from .config import Config
@@ -114,15 +115,16 @@ def format_notification(
 
 async def personalize_reply(
     reply: Reply, ai: AiResponder, name: str, text: str, all_replies: bool, history: History = (),
-    reactions: dict[str, str] | None = None,
+    reactions: dict[str, str] | None = None, emoji: bool = False, mood: str = "",
+    facts: dict[str, str] | None = None,
 ) -> Reply:
     if not text.strip() or reply.key == "sticker":
         return reply
     if not all_replies and reply.key != "default":
         return reply
     available = reactions or {}
-    emotions = tuple(e for e in EMOTIONS if e in available)
-    generated, source = await ai.generate_with_source(name, text, history=history, emotions=emotions)
+    emotions = tuple(e for e in EMOTIONS if emoji or e in available)
+    generated, source = await ai.generate_with_source(name, text, history=history, emotions=emotions, mood=mood, facts=facts)
     if generated:
         tags = STICKER_TAG.findall(generated)
         clean = STICKER_TAG.sub("", generated).strip()
@@ -131,7 +133,9 @@ async def personalize_reply(
             if len(tags) == 1 and STICKER_TAG.fullmatch(generated.strip().splitlines()[-1]):
                 emotion = tags[0].strip().lower()
                 if emotion in emotions:
-                    sticker = available[emotion]
+                    sticker = available.get(emotion)
+                    if not sticker and emoji and EMOJI[emotion] not in clean:
+                        clean += " " + EMOJI[emotion]
             return Reply(source, clean, sticker)
     return Reply("offline", random.choice((
         "Ну вот, связь опять капризничает. Попробуй чуть позже, ладно?",
@@ -161,11 +165,11 @@ def create_router(
         except TelegramAPIError:
             log.warning("Не удалось уведомить владельца о сбое ИИ")
 
-    pending: dict[int, asyncio.Task] = {}
+    pending: dict[tuple[str, int], asyncio.Task] = {}
     # Сообщения собеседника, пришедшие за время ожидания перед ответом.
-    unanswered: dict[int, list[Incoming]] = {}
+    unanswered: dict[tuple[str, int], list[Incoming]] = {}
     # Последний отправленный вариант в каждом чате — чтобы не повторяться подряд.
-    last_variant: dict[int, str] = {}
+    last_variant: dict[tuple[str, int], str] = {}
 
     def is_owner(user_id: int) -> bool:
         return user_id == config.owner_id or storage.is_owner(user_id)
@@ -243,10 +247,12 @@ def create_router(
 
     async def process_later(bot: Bot, message: Message, conn: Connection) -> None:
         chat_id = message.chat.id
+        key = (conn.id, chat_id)
         # Ждём: собеседник может дописать ещё сообщения или владелец ответит сам.
         # Задержка немного «плавает», чтобы ответ не приходил секунда в секунду.
-        await asyncio.sleep(config.reply_delay_seconds * random.uniform(0.7, 1.5))
-        items = unanswered.pop(chat_id, [])
+        prefs = storage.preferences(conn.owner_id)
+        await asyncio.sleep(prefs.get("delay", config.reply_delay_seconds) * random.uniform(0.7, 1.5))
+        items = unanswered.pop(key, [])
         if not items or storage.is_paused(chat_id):
             return
 
@@ -263,12 +269,24 @@ def create_router(
         if status is None:
             now = datetime.now(timezone.utc)
             cooldown = config.reply_cooldown_minutes * 60
-            reply = choose_reply(tpl, text, name, now, only_sticker, avoid=last_variant.get(chat_id))
+            direct = False
+            reply = choose_reply(tpl, text, name, now, only_sticker, avoid=last_variant.get(key))
             if reply is not None and ai is not None and not only_sticker:
+                prefs = storage.preferences(conn.owner_id)
+                history = (storage.recall(conn.owner_id, *key)[-context.turns:] if prefs.get("memory") and context.turns
+                           else context.get(key))
+                direct = prefs.get("provider") == "Groq" and ai.groq is not None
+                react = not important and not storage.sent_recently(chat_id, "ai_sticker", 120)
                 reply = await personalize_reply(
-                    reply, ai, name, text, config.ai_all_replies, context.get((conn.id, chat_id)),
-                    reactions={} if storage.sent_recently(chat_id, "ai_sticker", 120) else storage.reactions(conn.owner_id),
+                    reply, ai.groq if direct else ai, name, text, config.ai_all_replies, history,
+                    facts=storage.facts(conn.owner_id, *key) if history and prefs.get("memory") else None,
+                    reactions={e: random.choice(ids) for e, ids in storage.sticker_choices(conn.owner_id).items()}
+                    if react and prefs.get("stickers", True) else {},
+                    emoji=react and prefs.get("emoji", True),
+                    mood=mood_for(prefs.get("mood", "авто"), text, history, now.astimezone(tpl.timezone).hour),
                 )
+                if direct and reply.key == "ai":
+                    reply = Reply("groq", reply.text, reply.sticker)
             source = reply.key if reply else ""
             if source == "offline":
                 if storage.sent_recently(chat_id, "offline", 60):
@@ -279,7 +297,7 @@ def create_router(
                 # дальше молчим, чтобы не превращаться в спам.
                 followup = None
                 if reply.key != "sticker" and not storage.sent_recently(chat_id, "followup", cooldown):
-                    followup = choose_followup(tpl, name, now, avoid=last_variant.get(chat_id))
+                    followup = choose_followup(tpl, name, now, avoid=last_variant.get(key))
                 reply = followup
                 status = None if followup else "уже отвечал недавно"
             elif reply is None:
@@ -289,13 +307,19 @@ def create_router(
                 if not await send_reply(bot, chat_id, conn, reply, items[-1].message_id):
                     return  # владелец подключился к разговору
                 if reply.key in {"ai", "groq"} and reply.text:
-                    context.remember((conn.id, chat_id), text, reply.text)
+                    current = storage.preferences(conn.owner_id)
+                    storage.configure(conn.owner_id, count=current.get("count", 0) + 1)
+                    if prefs.get("memory"):
+                        storage.remember(conn.owner_id, *key, prefs["revision"], context.turns, text, reply.text)
+                    elif current.get("revision") == prefs.get("revision"):
+                        context.remember(key, text, reply.text)
                 else:
                     storage.mark_sent(chat_id, reply.key)
                 if reply.variant:
-                    last_variant[chat_id] = reply.variant
+                    last_variant[key] = reply.variant
                 log.info("Ответил в чат %s (%s)", chat_id, reply.key)
-            await alert_owner(bot, conn.owner_chat_id, source)
+            if source != "groq" or not direct:
+                await alert_owner(bot, conn.owner_chat_id, source)
 
         mode = config.notify_mode
         if mode == "off" or storage.is_paused(chat_id):
@@ -334,25 +358,26 @@ def create_router(
 
         conn = await get_connection(bot, message.business_connection_id)
         chat_id = message.chat.id
+        key = (conn.id, chat_id)
 
         if message.from_user.id == conn.owner_id:
             # Владелец ответил сам — даём ему вести разговор.
-            unanswered.pop(chat_id, None)
+            unanswered.pop(key, None)
             context.clear((conn.id, chat_id))
-            storage.pause_chat(chat_id, config.owner_takeover_minutes * 60)
-            if task := pending.pop(chat_id, None):
+            storage.pause_chat(chat_id, storage.preferences(conn.owner_id).get("pause", config.owner_takeover_minutes) * 60)
+            if task := pending.pop(key, None):
                 task.cancel()
             return
 
         if message.from_user.is_bot or storage.is_paused(chat_id):
             return
 
-        unanswered.setdefault(chat_id, []).append(incoming_from_message(message))
-        if task := pending.pop(chat_id, None):
+        unanswered.setdefault(key, []).append(incoming_from_message(message))
+        if task := pending.pop(key, None):
             task.cancel()
         task = asyncio.create_task(process_later(bot, message, conn))
-        pending[chat_id] = task
-        task.add_done_callback(lambda t: pending.pop(chat_id, None) if pending.get(chat_id) is t else None)
+        pending[key] = task
+        task.add_done_callback(lambda t: pending.pop(key, None) if pending.get(key) is t else None)
 
     # --- кнопки под оповещениями ---
 
@@ -386,6 +411,52 @@ def create_router(
 
     private_chat = F.chat.type == "private"
 
+    def panel_owner(owner):
+        return owner == config.owner_id if config.owner_id else storage.active_owner(owner)
+
+    def panel_options():
+        return options(config, ai is not None and ai.groq is not None)
+
+    @router.message(private_chat, Command("panel"))
+    async def cmd_panel(message: Message) -> None:
+        owner = message.from_user.id
+        if panel_owner(owner):
+            body, markup = panel(storage.preferences(owner), panel_options(), context.turns)
+            await message.answer(body, reply_markup=markup)
+
+    @router.callback_query(F.data.startswith("panel:"))
+    async def on_panel(callback: CallbackQuery) -> None:
+        owner = callback.from_user.id
+        msg = callback.message
+        if not isinstance(msg, Message) or msg.chat.type != "private" or msg.chat.id != owner or not panel_owner(owner):
+            await callback.answer("Нет доступа")
+            return
+        action = callback.data.split(":", 1)[1]
+        prefs = storage.preferences(owner)
+        choices = panel_options()
+        confirm = False
+        if action in choices:
+            values = choices[action][1]
+            old = prefs.get(action, values[0])
+            index = values.index(old) if old in values else -1
+            storage.configure(owner, **{action: values[(index + 1) % len(values)]})
+        elif action == "memory" and context.turns:
+            if prefs.get("memory"):
+                confirm = True
+            else:
+                storage.configure(owner, memory=True)
+                context.clear_connections(storage.connections_for(owner))
+        elif action == "erase" and prefs.get("memory"):
+            storage.configure(owner, memory=False)
+            context.clear_connections(storage.connections_for(owner))
+        await callback.answer()
+        body, markup = panel(storage.preferences(owner), choices, context.turns, confirm)
+        try:
+            await msg.edit_text(body, reply_markup=markup)
+        except TelegramBadRequest as error:
+            if "message is not modified" not in error.message.lower():
+                raise
+
     @router.message(private_chat, Command("start", "help"))
     async def cmd_help(message: Message) -> None:
         if not is_owner(message.from_user.id):
@@ -407,9 +478,10 @@ def create_router(
             "/status — текущее состояние\n"
             "/ignore <code>chat_id</code> — не отвечать в этом чате\n"
             "/unignore <code>chat_id</code> — снова отвечать в этом чате\n\n"
+            "/panel — характер, паузы, память и реакции\n"
             "Пришлите мне стикер — я покажу его ID для replies.toml.\n\n"
             "Если вы сами напишете в чате, бот замолчит там на "
-            f"{config.owner_takeover_minutes} мин.",
+            f"{storage.preferences(message.from_user.id).get('pause', config.owner_takeover_minutes)} мин.",
             parse_mode="HTML",
         )
 
@@ -462,7 +534,7 @@ def create_router(
         storage.set_ignored(chat_id, ignored)
         await message.answer(f"Чат {chat_id}: " + ("бот не отвечает" if ignored else "бот снова отвечает"))
 
-    @router.message(private_chat, Command("sticker", "stickers", "unsticker"))
+    @router.message(private_chat, Command("sticker", "addsticker", "stickers", "unsticker"))
     async def cmd_reactions(message: Message, command: CommandObject) -> None:
         owner = message.from_user.id
         if not is_owner(owner):
@@ -473,7 +545,7 @@ def create_router(
             await message.answer(
                 "Эмоции: " + ", ".join(EMOTIONS) + "\nНазначены: " + active
                 + "\nОтветь на свой стикер командой /sticker смех. "
-                "Новая привязка заменит старую. Удалить — /unsticker смех."
+                "Для ещё одного варианта — /addsticker смех. Удалить — /unsticker смех."
             )
             return
         if command.command == "unsticker":
@@ -484,7 +556,10 @@ def create_router(
         if not original or not original.sticker or original.sticker.type != "regular":
             await message.answer("Отправь обычный стикер и ответь на него командой /sticker " + emotion)
             return
-        storage.set_reaction(owner, emotion, original.sticker.file_id)
+        if command.command == "addsticker":
+            storage.add_sticker(owner, emotion, original.sticker.file_id)
+        else:
+            storage.set_reaction(owner, emotion, original.sticker.file_id)
         await message.answer(f"Стикер сохранён для эмоции «{emotion}».")
 
     @router.message(private_chat, F.sticker)
